@@ -38,7 +38,7 @@ def tree_usage(root: Path, expected: os.stat_result, *, live: bool) -> tuple[int
             raise RuntimeError("entry disappeared during strict final measurement")
         missing += 1
 
-    def walk(fd: int, depth: int) -> tuple[int, int]:
+    def walk(fd: int, depth: int, directory: Path) -> tuple[int, int]:
         if depth > 128:
             raise RuntimeError("measurement directory depth exceeds 128")
         logical = allocated = 0
@@ -52,7 +52,7 @@ def tree_usage(root: Path, expected: os.stat_result, *, live: bool) -> tuple[int
                 if st.st_dev != identity[0]:
                     raise RuntimeError(f"unexpected filesystem crossing below {root}")
                 if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):
-                    raise RuntimeError(f"unexpected non-regular storage entry below {root}")
+                    raise RuntimeError(f"unexpected non-regular storage entry: {directory / item.name} mode={stat.filemode(st.st_mode)}")
                 logical += st.st_size
                 allocated += st.st_blocks * 512
                 if stat.S_ISDIR(st.st_mode):
@@ -64,7 +64,7 @@ def tree_usage(root: Path, expected: os.stat_result, *, live: bool) -> tuple[int
                     try:
                         if root_identity(os.fstat(child)) != (st.st_dev, st.st_ino):
                             raise RuntimeError(f"directory identity changed below {root}")
-                        sl, sa = walk(child, depth + 1)
+                        sl, sa = walk(child, depth + 1, directory / item.name)
                         logical += sl
                         allocated += sa
                     finally:
@@ -76,7 +76,7 @@ def tree_usage(root: Path, expected: os.stat_result, *, live: bool) -> tuple[int
         st = os.fstat(fd)
         if root_identity(st) != identity:
             raise RuntimeError(f"measurement root identity changed: {root}")
-        logical, allocated = walk(fd, 0)
+        logical, allocated = walk(fd, 0, root)
         if root_identity(os.stat(root, follow_symlinks=False)) != identity:
             raise RuntimeError(f"measurement root identity changed: {root}")
         return logical + st.st_size, allocated + st.st_blocks * 512, missing
@@ -221,7 +221,9 @@ def main() -> int:
         "enforcement": "userspace sample-and-terminate; NOT kernel quota or proof against sub-interval transient peaks",
     }
     receipt_path.write_text(json.dumps(receipt, sort_keys=True, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps(receipt, sort_keys=True))
+    # Keep guarded child stdout machine-readable (e.g. sqlite-smoke.json).
+    # Workflow logs still capture stderr and the complete receipt file.
+    print(json.dumps(receipt, sort_keys=True), file=sys.stderr)
     return rc if breach is None else 70
 
 

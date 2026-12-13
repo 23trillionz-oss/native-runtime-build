@@ -72,11 +72,24 @@ run_guarded sqlite-configure env CFLAGS='-O2 -g0 -fPIC -march=x86-64 -mtune=gene
 run_guarded sqlite-make make -j2
 run_guarded sqlite-install make DESTDIR="$BUILD/stage" install
 cd "$BUILD/py-src"
-run_guarded python-configure env CPPFLAGS="-I$SQL_PREFIX/include" LDFLAGS="-L$SQL_PREFIX/lib" PKG_CONFIG_PATH="$SQL_PREFIX/lib/pkgconfig" CFLAGS='-O2 -g0 -march=x86-64 -mtune=generic' ./configure --prefix=/usr/local --enable-shared --with-ensurepip=install --with-system-expat
+# Link the staged, PIC static SQLite explicitly, including its transitive
+# static dependencies. The installed .pc file describes /usr/local, not
+# DESTDIR; pkg-config's default non-static flags omit Libs.private.
+[[ -f "$SQL_PREFIX/lib/libsqlite3.a" && -f "$SQL_PREFIX/include/sqlite3.h" ]] || { echo 'BLOCKED: staged SQLite inputs absent' >&2; exit 37; }
+run_guarded python-configure env CPPFLAGS="-I$SQL_PREFIX/include" LDFLAGS="-L$SQL_PREFIX/lib" LIBSQLITE3_CFLAGS="-I$SQL_PREFIX/include" LIBSQLITE3_LIBS="$SQL_PREFIX/lib/libsqlite3.a -lm -lz -ldl -pthread" CFLAGS='-O2 -g0 -march=x86-64 -mtune=generic' ./configure --prefix=/usr/local --enable-shared --with-ensurepip=install --with-system-expat
+grep -qx 'MODULE__SQLITE3_STATE=yes' Makefile || { echo 'BLOCKED: CPython configure did not enable _sqlite3' >&2; exit 37; }
 run_guarded python-make make -j2
-run_guarded python-install make altinstall DESTDIR="$BUILD/stage"
-RUNTIME="$BUILD/runtime"; mkdir -m 0755 -p "$RUNTIME/root/usr/local" "$RUNTIME/bin" "$RUNTIME/wheelhouse"
-run_guarded runtime-copy cp -a "$BUILD/stage/usr/local/." "$RUNTIME/root/usr/local/"
+# Verify actual Python/SQLite behavior before spending time installing it.
+run_guarded python-built-sqlite-smoke env LD_LIBRARY_PATH="$BUILD/py-src" PYTHONDONTWRITEBYTECODE=1 ./python "$ROOT/sqlite-smoke.py"
+# CPython 3.14 compileall -j0 uses a forkserver with temporary Unix sockets.
+# Serial bytecode generation avoids those IPC entries without relaxing the
+# storage monitor's rejection of unexpected special files.
+run_guarded python-install make altinstall COMPILEALL_OPTS=-j1 DESTDIR="$BUILD/stage"
+RUNTIME="$BUILD/runtime"; mkdir -m 0755 -p "$RUNTIME/root/usr" "$RUNTIME/bin" "$RUNTIME/wheelhouse"
+# Same-filesystem rename of the owned staged tree avoids keeping an unnecessary
+# second full installed runtime during packaging and verification.
+[[ ! -e "$RUNTIME/root/usr/local" && ! -L "$RUNTIME/root/usr/local" ]] || exit 38
+run_guarded runtime-move mv -T -- "$BUILD/stage/usr/local" "$RUNTIME/root/usr/local"
 run_guarded wheelhouse-copy cp "$ROOT/wheelhouse/"*.whl "$RUNTIME/wheelhouse/"
 cp "$ROOT/wheelhouse/SHA256SUMS" "$RUNTIME/wheelhouse/SHA256SUMS"
 cp "$ROOT/requirements-stage12-test.lock" "$ROOT/sources.lock.json" "$ROOT/sqlite-smoke.py" "$ROOT/install-test-deps.sh" "$ROOT/verify-inputs.py" "$RUNTIME/"
