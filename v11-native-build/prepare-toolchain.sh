@@ -22,11 +22,58 @@ RUNNER_TEMP="${RUNNER_TEMP:-}"
 RUNNER_TEMP="$(cd "$RUNNER_TEMP" && pwd -P)"
 RECEIPT_DIR="${V11_TOOLCHAIN_RECEIPT_DIR:-$RUNNER_TEMP/v11-toolchain-receipt}"
 [[ "$RECEIPT_DIR" == "$RUNNER_TEMP/v11-toolchain-receipt" && ! -e "$RECEIPT_DIR" && ! -L "$RECEIPT_DIR" ]] || { echo 'BLOCKED: unsafe or pre-existing toolchain receipt path' >&2; exit 25; }
-APT_SNAPSHOT_FILE=/etc/apt/apt.conf.d/90-v11-pinned-snapshot
-[[ ! -e "$APT_SNAPSHOT_FILE" && ! -L "$APT_SNAPSHOT_FILE" ]] || { echo 'BLOCKED: pinned snapshot config path already exists' >&2; exit 26; }
-printf 'APT::Snapshot "%s";\n' "$SNAPSHOT" >/etc/apt/apt.conf.d/90-v11-pinned-snapshot
-apt-get update
-DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+# The minimal pinned image lacks CA certificates. Bootstrap HTTPS trust from
+# the exact already-verified public certifi wheel, not from unsigned packages,
+# live archive fallback, or disabled TLS validation. The byte range below is
+# the raw DEFLATE member for certifi/cacert.pem in this specific wheel.
+CA_WHEEL="$ROOT/wheelhouse/certifi-2026.10.23-py3-none-any.whl"
+[[ -f "$CA_WHEEL" && ! -L "$CA_WHEEL" ]] || { echo 'BLOCKED: pinned CA wheel missing or unsafe' >&2; exit 26; }
+printf '%s  %s\n' 'e9b54de76e530bb6cf0ccd036787103acb58fd42ba930ea8bf948ddbaa2f61d1' "$CA_WHEEL" | sha256sum -c -
+[[ "$(wc -c <"$CA_WHEEL")" -eq 135082 ]] || exit 26
+KEYRING=/usr/share/keyrings/ubuntu-archive-keyring.gpg
+[[ -f "$KEYRING" && -s "$KEYRING" ]] || { echo 'BLOCKED: pinned image Ubuntu archive keyring absent' >&2; exit 26; }
+APT_ROOT="$(mktemp -d /etc/apt/v11-snapshot.XXXXXXXX)"
+chmod 0755 "$APT_ROOT"
+CA_FILE="$APT_ROOT/cacert.pem"
+# Wrap the pinned ZIP deflate stream in a gzip header and its original CRC32/size.
+# gzip checks the trailer; the full wheel and extracted PEM also have SHA-256 pins.
+{
+  printf '\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03'
+  dd if="$CA_WHEEL" iflag=skip_bytes,count_bytes skip=376 count=129912 status=none
+  printf '\x17\x1c\xd2\xd2\x57\x99\x03\x00'
+} | gzip -dc >"$CA_FILE"
+printf '%s  %s\n' '2ef52ad56b4803e264045c915e55c236cbfa045b84b81efefc218a19eb44bd2b' "$CA_FILE" | sha256sum -c -
+[[ "$(wc -c <"$CA_FILE")" -eq 235863 ]] || exit 26
+chmod 0644 "$CA_FILE"
+# Explicit snapshot-only sources and a fresh lists directory prevent fallback
+# to the live archive or cached indexes. Retain TLS AND Ubuntu archive signatures.
+APT_SOURCE="$APT_ROOT/pinned.sources"
+cat >"$APT_SOURCE" <<EOF
+Types: deb
+URIs: https://snapshot.ubuntu.com/ubuntu/$SNAPSHOT
+Suites: noble noble-updates noble-backports noble-security
+Components: main restricted universe multiverse
+Architectures: amd64
+Signed-By: $KEYRING
+Snapshot: no
+EOF
+chmod 0644 "$APT_SOURCE"
+mkdir -m 0755 "$APT_ROOT/lists"
+APT_OPTS=(
+  -o "Dir::Etc::sourcelist=$APT_SOURCE"
+  -o 'Dir::Etc::sourceparts=-'
+  -o "Dir::State::lists=$APT_ROOT/lists/"
+  -o "Acquire::https::CAInfo=$CA_FILE"
+  -o 'Acquire::https::Verify-Peer=true'
+  -o 'Acquire::https::Verify-Host=true'
+  -o 'Acquire::AllowInsecureRepositories=false'
+  -o 'Acquire::AllowDowngradeToInsecureRepositories=false'
+  -o 'APT::Get::AllowUnauthenticated=false'
+  -o 'APT::Update::Error-Mode=any'
+  -o 'Acquire::Retries=0'
+)
+apt-get "${APT_OPTS[@]}" update
+DEBIAN_FRONTEND=noninteractive apt-get "${APT_OPTS[@]}" install -y --no-install-recommends \
   build-essential pkg-config ca-certificates curl xz-utils tar gzip \
   zlib1g-dev libssl-dev libbz2-dev libreadline-dev libncursesw5-dev \
   libffi-dev liblzma-dev libgdbm-dev libgdbm-compat-dev uuid-dev \
