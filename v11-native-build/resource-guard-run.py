@@ -8,26 +8,80 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
 
 
-def tree_usage(root: Path, device: int) -> tuple[int, int]:
-    logical = allocated = 0
-    stack = [root]
-    while stack:
-        directory = stack.pop()
-        with os.scandir(directory) as entries:
+def root_identity(st: os.stat_result) -> tuple[int, int]:
+    if not stat.S_ISDIR(st.st_mode):
+        raise RuntimeError("measurement root is not a real directory")
+    return st.st_dev, st.st_ino
+
+
+def tree_usage(root: Path, expected: os.stat_result, *, live: bool) -> tuple[int, int, int]:
+    """Measure observed entries, not an atomic snapshot of a changing tree.
+
+    A child name may vanish after enumeration during a live compiler step.
+    Count that race explicitly; do not suppress missing roots, permission/I/O
+    errors, identity changes, filesystem crossings or any post-exit failure.
+    Directory descriptors prevent following a replacement symlink on descent.
+    """
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    identity = root_identity(expected)
+    missing = 0
+
+    def vanished() -> None:
+        nonlocal missing
+        if not live:
+            raise RuntimeError("entry disappeared during strict final measurement")
+        missing += 1
+
+    def walk(fd: int, depth: int) -> tuple[int, int]:
+        if depth > 128:
+            raise RuntimeError("measurement directory depth exceeds 128")
+        logical = allocated = 0
+        with os.scandir(fd) as entries:
             for item in entries:
-                st = item.stat(follow_symlinks=False)
-                if st.st_dev != device:
+                try:
+                    st = item.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    vanished()
+                    continue
+                if st.st_dev != identity[0]:
                     raise RuntimeError(f"unexpected filesystem crossing below {root}")
+                if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):
+                    raise RuntimeError(f"unexpected non-regular storage entry below {root}")
                 logical += st.st_size
                 allocated += st.st_blocks * 512
-                if item.is_dir(follow_symlinks=False):
-                    stack.append(Path(item.path))
-    return logical, allocated
+                if stat.S_ISDIR(st.st_mode):
+                    try:
+                        child = os.open(item.name, flags, dir_fd=fd)
+                    except FileNotFoundError:
+                        vanished()
+                        continue
+                    try:
+                        if root_identity(os.fstat(child)) != (st.st_dev, st.st_ino):
+                            raise RuntimeError(f"directory identity changed below {root}")
+                        sl, sa = walk(child, depth + 1)
+                        logical += sl
+                        allocated += sa
+                    finally:
+                        os.close(child)
+        return logical, allocated
+
+    fd = os.open(root, flags)
+    try:
+        st = os.fstat(fd)
+        if root_identity(st) != identity:
+            raise RuntimeError(f"measurement root identity changed: {root}")
+        logical, allocated = walk(fd, 0)
+        if root_identity(os.stat(root, follow_symlinks=False)) != identity:
+            raise RuntimeError(f"measurement root identity changed: {root}")
+        return logical + st.st_size, allocated + st.st_blocks * 512, missing
+    finally:
+        os.close(fd)
 
 
 def terminate_group(proc: subprocess.Popen[bytes]) -> None:
@@ -64,7 +118,7 @@ def main() -> int:
     output = a.output.resolve(strict=True)
     scratch_stat = os.stat(scratch, follow_symlinks=False)
     output_stat = os.stat(output, follow_symlinks=False)
-    if not os.path.isdir(scratch) or not os.path.isdir(output) or scratch == output:
+    if not os.path.isdir(scratch) or not os.path.isdir(output) or scratch == output or scratch in output.parents or output in scratch.parents:
         raise SystemExit("BLOCKED: distinct pre-existing scratch/output directories required")
     if scratch_stat.st_dev != output_stat.st_dev:
         raise SystemExit("BLOCKED: scratch and output must share the measured filesystem")
@@ -80,6 +134,7 @@ def main() -> int:
     samples = 0
     peak_s_l = peak_s_a = peak_o_l = peak_o_a = 0
     max_gap_ns = 0
+    live_s_missing = live_o_missing = 0
     previous = time.monotonic_ns()
     breach: str | None = None
     while proc.poll() is None:
@@ -89,12 +144,14 @@ def main() -> int:
         if max_gap_ns > a.max_gap_ms * 1_000_000:
             breach = f"monitor sampling gap {max_gap_ns} ns > {a.max_gap_ms} ms"
         try:
-            s_l, s_a = tree_usage(scratch, scratch_stat.st_dev)
-            o_l, o_a = tree_usage(output, output_stat.st_dev)
+            s_l, s_a, s_missing = tree_usage(scratch, scratch_stat, live=True)
+            live_s_missing += s_missing
+            o_l, o_a, o_missing = tree_usage(output, output_stat, live=True)
+            live_o_missing += o_missing
             free = shutil.disk_usage(scratch).free
-            if os.stat(scratch, follow_symlinks=False).st_ino != scratch_stat.st_ino:
+            if root_identity(os.stat(scratch, follow_symlinks=False)) != root_identity(scratch_stat):
                 raise RuntimeError("scratch identity changed during monitored step")
-            if os.stat(output, follow_symlinks=False).st_ino != output_stat.st_ino:
+            if root_identity(os.stat(output, follow_symlinks=False)) != root_identity(output_stat):
                 raise RuntimeError("output identity changed during monitored step")
             samples += 1
             peak_s_l, peak_s_a = max(peak_s_l, s_l), max(peak_s_a, s_a)
@@ -118,8 +175,10 @@ def main() -> int:
     # Capture post-exit allocation as well as periodic samples; a command may
     # finish between two polls after creating its final files.
     try:
-        s_l, s_a = tree_usage(scratch, scratch_stat.st_dev)
-        o_l, o_a = tree_usage(output, output_stat.st_dev)
+        s_l, s_a, _ = tree_usage(scratch, scratch_stat, live=False)
+        o_l, o_a, _ = tree_usage(output, output_stat, live=False)
+        if root_identity(os.stat(scratch, follow_symlinks=False)) != root_identity(scratch_stat) or root_identity(os.stat(output, follow_symlinks=False)) != root_identity(output_stat):
+            raise RuntimeError("measurement root identity changed during final scan")
         free = shutil.disk_usage(scratch).free
         samples += 1
         now = time.monotonic_ns()
@@ -148,6 +207,9 @@ def main() -> int:
         "sample_interval_ms": a.interval_ms,
         "max_sample_gap_ms": a.max_gap_ms,
         "samples": samples,
+        "live_scratch_disappeared_entries": live_s_missing,
+        "live_output_disappeared_entries": live_o_missing,
+        "measurement_policy": "non-atomic live scans with counted vanished children; strict post-exit scan; root and opened-directory identity checks",
         "maximum_sample_gap_ns": max_gap_ns,
         "peak_scratch_logical_bytes": peak_s_l,
         "peak_scratch_allocated_bytes": peak_s_a,
