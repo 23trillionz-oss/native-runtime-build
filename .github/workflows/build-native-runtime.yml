@@ -1,0 +1,83 @@
+name: V11 public native engineering-runtime build
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_public_repository:
+        description: Confirm this repository is public and contains only this generic build recipe, public dependency locks, and public dependencies.
+        required: true
+        type: boolean
+        default: false
+      confirm_artifact_storage_headroom:
+        description: Confirm at least 128 MiB free shared Actions artifact storage and no charge for this one-day artifact.
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v11-native-runtime-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: ${{ github.event.repository.visibility == 'public' && inputs.confirm_public_repository == true && inputs.confirm_artifact_storage_headroom == true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    container:
+      image: ubuntu@sha256:b7521181b30c566b297c6b60a0a59124213353c05552c67c76285ffef2866486
+    defaults:
+      run:
+        working-directory: v11-native-build
+        shell: bash
+    steps:
+      - name: Checkout only the generic public build package
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Enforce public manual-only scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPOSITORY_VISIBILITY: ${{ github.event.repository.visibility }}
+          PUBLIC_CONFIRMATION: ${{ inputs.confirm_public_repository }}
+          STORAGE_CONFIRMATION: ${{ inputs.confirm_artifact_storage_headroom }}
+        run: |
+          test "$EVENT_NAME" = workflow_dispatch
+          test "$REPOSITORY_VISIBILITY" = public
+          test "$PUBLIC_CONFIRMATION" = true
+          test "$STORAGE_CONFIRMATION" = true
+          test -f sources.lock.json
+          test -f requirements-stage12-test.lock
+          test ! -e candidate-source.tar
+          test ! -e .env
+      - name: Verify the exact public file set and hashes before package installation
+        run: bash ./verify-public-repository.sh
+      - name: Install build dependencies from pinned Ubuntu snapshot
+        env:
+          RUNNER_TEMP: ${{ runner.temp }}
+          V11_TOOLCHAIN_RECEIPT_DIR: ${{ runner.temp }}/v11-toolchain-receipt
+          V11_BUILD_IMAGE_DIGEST: sha256:b7521181b30c566b297c6b60a0a59124213353c05552c67c76285ffef2866486
+        run: bash ./prepare-toolchain.sh
+      - name: Repeat content verification with the pinned container Python
+        run: python3 ./verify-public-repository.py
+      - name: Build and verify CPython plus SQLite
+        env:
+          RUNNER_TEMP: ${{ runner.temp }}
+          V11_TOOLCHAIN_RECEIPT_DIR: ${{ runner.temp }}/v11-toolchain-receipt
+          V11_BUILD_IMAGE_DIGEST: sha256:b7521181b30c566b297c6b60a0a59124213353c05552c67c76285ffef2866486
+          V11_OUTPUT_DIR: ${{ runner.temp }}/v11-native-output
+        run: bash ./build-runtime.sh --fetch
+      - name: Independently revalidate final packaged runtime and receipts
+        env:
+          RUNNER_TEMP: ${{ runner.temp }}
+        run: python3 ./verify-build-output.py --phase final --output "$RUNNER_TEMP/v11-native-output"
+      - name: Upload public runtime artifact and receipts
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: v11-cpython-3.14.7-sqlite-3.53.4-linux-amd64-${{ github.run_id }}
+          path: ${{ runner.temp }}/v11-native-output/
+          if-no-files-found: error
+          retention-days: 1

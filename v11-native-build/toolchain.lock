@@ -1,0 +1,12 @@
+# V11 public native engineering-runtime profile (not product-runner acceptance).
+# Apt package versions resolve from this immutable Ubuntu archive snapshot.
+ubuntu_image=ubuntu@sha256:b7521181b30c566b297c6b60a0a59124213353c05552c67c76285ffef2866486
+ubuntu_release=noble
+apt_snapshot=20261212T000000Z
+architecture=amd64
+glibc=2.39
+parallel_jobs=2
+max_scratch_bytes=905969664
+max_artifact_bytes=134217728
+total_output_cap_bytes=1073741824
+reserve_bytes=33554432

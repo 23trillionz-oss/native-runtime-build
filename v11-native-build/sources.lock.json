@@ -1,0 +1,46 @@
+{
+  "schema": "v11-public-native-build-sources-v1",
+  "target": {
+    "os": "Ubuntu 24.04 LTS",
+    "architecture": "x86_64",
+    "glibc": "2.39",
+    "python": "3.14.7",
+    "sqlite": "3.53.4"
+  },
+  "sources": [
+    {
+      "name": "Python-3.14.7.tar.xz",
+      "url": "https://www.python.org/ftp/python/3.14.7/Python-3.14.7.tar.xz",
+      "bytes": 24053924,
+      "digest_algorithm": "sha256",
+      "digest": "3b48dac8fb59f62eaa67ac83c1eb12bda1b7a08406dd286e252c11a66be27f81",
+      "signature_material": "Python-3.14.7.tar.xz.sigstore",
+      "signature_material_sha256": "6f41efc358b146b5548dbfc0414e9247441f8524fb6ef59f1c4ca946ffc70701",
+      "signature_verification": "NOT_PERFORMED; the source archive is authenticated here by the matching official published SHA-256, not by a claimed Sigstore verification"
+    },
+    {
+      "name": "sqlite-autoconf-3530400.tar.gz",
+      "url": "https://www.sqlite.org/2026/sqlite-autoconf-3530400.tar.gz",
+      "bytes": 3283177,
+      "digest_algorithm": "sha3_256",
+      "digest": "454e45f61c6bd75b7420e7190732dea03ce6639c63ada47bbc592f67fc340338"
+    }
+  ],
+  "build_profile": {
+    "ubuntu_base_image": "ubuntu@sha256:b7521181b30c566b297c6b60a0a59124213353c05552c67c76285ffef2866486",
+    "apt_snapshot": "20261212T000000Z",
+    "cflags": "-O2 -g0 -march=x86-64 -mtune=generic",
+    "parallel_jobs": 2,
+    "max_scratch_bytes": 905969664,
+    "max_artifact_bytes": 134217728,
+    "combined_workspace_cap_bytes": 1073741824,
+    "residual_cap_reserve_bytes": 33554432
+  },
+  "boundaries": {
+    "contains_v11_source": false,
+    "contains_credentials": false,
+    "changes_operational_runner_pin": false,
+    "dispatches_product": false,
+    "source_sigstore_bundle_cryptographically_verified": false
+  }
+}
