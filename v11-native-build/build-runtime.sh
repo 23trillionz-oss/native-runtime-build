@@ -35,7 +35,7 @@ check_budget() {
 run_guarded() {
   local stage="$1"; shift
   python3 "$ROOT/resource-guard-run.py" --scratch "$BUILD" --output "$OUT" --stage "$stage" --max-gap-ms 500 -- \
-    "$@"
+    "$@" || return $?
   check_budget
 }
 cleanup() {
@@ -105,7 +105,16 @@ WRAPPER
 chmod 0555 "$RUNTIME/bin/v11-python"; PY="$RUNTIME/bin/v11-python"
 PYTHONDONTWRITEBYTECODE=1 "$PY" -c 'import sys,sqlite3; assert sys.version_info[:3]==(3,14,7); assert sqlite3.sqlite_version=="3.53.4"; print(sys.version,sqlite3.sqlite_version)' >"$BUILD/version.txt"
 run_guarded sqlite-behavior-test env TMPDIR="$BUILD/tmp" TEMP="$BUILD/tmp" TMP="$BUILD/tmp" PYTHONDONTWRITEBYTECODE=1 "$PY" "$ROOT/sqlite-smoke.py" >"$BUILD/sqlite-smoke.json"
-run_guarded locked-dependency-install env TMPDIR="$BUILD/tmp" TEMP="$BUILD/tmp" TMP="$BUILD/tmp" PIP_CACHE_DIR="$BUILD/pip-cache" PIP_NO_CACHE_DIR=1 PYTHONDONTWRITEBYTECODE=1 "$PY" "$ROOT/install-test-deps.sh" "$PY" "$BUILD/test-deps" >"$BUILD/test-dependencies.log" 2>&1
+# Repository scripts are mode 100644. Invoke the shell helper through Bash.
+# Preserve the original failure status and expose a bounded diagnostic tail.
+if run_guarded locked-dependency-install env TMPDIR="$BUILD/tmp" TEMP="$BUILD/tmp" TMP="$BUILD/tmp" PIP_CACHE_DIR="$BUILD/pip-cache" PIP_NO_CACHE_DIR=1 PYTHONDONTWRITEBYTECODE=1 bash "$ROOT/install-test-deps.sh" "$PY" "$BUILD/test-deps" >"$BUILD/test-dependencies.log" 2>&1; then
+  tail -c 32768 "$BUILD/test-dependencies.log"
+else
+  rc=$?
+  echo "BLOCKED: locked-dependency-install exit=$rc" >&2
+  tail -c 32768 "$BUILD/test-dependencies.log" >&2
+  exit "$rc"
+fi
 run_guarded locked-dependency-import-test env TMPDIR="$BUILD/tmp" TEMP="$BUILD/tmp" TMP="$BUILD/tmp" PYTHONPATH="$BUILD/test-deps" PYTHONDONTWRITEBYTECODE=1 "$PY" -c 'import pytest,google.protobuf,httpx,websockets; print("imports PASS",pytest.__version__,google.protobuf.__version__,httpx.__version__,websockets.__version__)' >"$BUILD/dependency-imports.txt"
 run_guarded native-dependency-audit python3 "$ROOT/native-dependency-audit.py" "$RUNTIME/root/usr/local" "$BUILD/native-dependencies.json"
 mkdir -p "$OUT/receipts"; cp "$BUILD/version.txt" "$OUT/receipts/"; cp "$BUILD/sqlite-smoke.json" "$OUT/receipts/"; cp "$BUILD/dependency-imports.txt" "$OUT/receipts/"; cp "$BUILD/test-dependencies.log" "$OUT/receipts/"; cp "$BUILD/native-dependencies.json" "$OUT/receipts/"; cp "$BUILD/build.log" "$OUT/receipts/"
@@ -120,8 +129,9 @@ pkgs=subprocess.check_output(['dpkg-query','-W','-f=${Package}\\t${Version}\\t${
 print(json.dumps({"schema":"v11-linux-native-runtime-build-receipt-v1","target":json.load(open(lock))['target'],"arch":platform.machine(),"glibc":first('getconf','GNU_LIBC_VERSION'),"toolchain":{"gcc":first('gcc','--version'),"make":first('make','--version'),"ld":first('ld','--version'),"pkg_config":first('pkg-config','--version')},"installed_package_inventory_sha256":hashlib.sha256(('\n'.join(pkgs)+'\n').encode()).hexdigest(),"source_lock_sha256":hashlib.sha256(open(lock,'rb').read()).hexdigest(),"sqlite_smoke":"PASS","linux_locked_dependency_imports":"PASS","contains_v11_source":False,"product_runner_acceptance":False,"git_provenance":False},sort_keys=True,indent=2))
 PY
 (cd "$RUNTIME" && find . -type f -print0 | sort -z | xargs -0 sha256sum >"$BUILD/runtime-files.sha256"); cp "$BUILD/runtime-files.sha256" "$RUNTIME/SHA256SUMS"
-run_guarded runtime-package tar -C "$BUILD" --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner -czf "$BUILD/v11-linux-native-runtime.tar.gz" runtime
-run_guarded artifact-copy cp "$BUILD/v11-linux-native-runtime.tar.gz" "$OUT/"
+# Write the archive directly into the bounded, monitored output tree.
+# Do not keep a second compressed copy in scratch during extraction tests.
+run_guarded runtime-package tar -C "$BUILD" --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner -czf "$OUT/v11-linux-native-runtime.tar.gz" runtime
 python3 - "$OUT" <<'PY'
 import hashlib,json,sys
 from pathlib import Path
@@ -135,7 +145,8 @@ p=out/'build-receipt.json'; r=json.loads(p.read_text())
 r.update({"runtime_archive":"v11-linux-native-runtime.tar.gz","runtime_archive_sha256":h(archive),"sqlite_behavior_sha256":h(out/'receipts/sqlite-smoke.json'),"native_dependency_manifest_sha256":h(out/'receipts/native-dependencies.json'),"sqlite_smoke":"PASS","packaged_runtime_smoke":"PENDING","product_runner_acceptance":False})
 p.write_text(json.dumps(r,sort_keys=True,indent=2)+'\n')
 PY
-(cd "$OUT" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum >SHA256SUMS)
+# Outer manifest keys must match canonical relative names in verify_manifest.
+(cd "$OUT" && find . -type f ! -path './SHA256SUMS' -printf '%P\0' | sort -z | xargs -0 sha256sum >SHA256SUMS)
 run_guarded packaged-runtime-validation python3 "$ROOT/verify-build-output.py" --phase run --output "$OUT" --extract "$BUILD/verified-runtime" --dependency-target "$BUILD/test-deps"
 cp "$BUILD/build.log" "$OUT/receipts/build.log"
 python3 - "$OUT" <<'PY'
